@@ -48,21 +48,29 @@
 - **Job-basiert:** flohmarkt erzeugt `promote`-/`unpromote`-Jobs (automatisch bei neuem Artikel, manuell auf Wunsch, automatisch bei "verkauft"/Preis-Änderung). socialmedia claimt Jobs, führt aus, meldet Ergebnisse — Status bleibt dadurch in flohmarkt sichtbar ("auf 4 Accounts geteilt").
 - **Idempotenz:** Job-Claim atomar via Lease; Ausführung pro (Job, Account) idempotent → keine Doppelposts.
 - **Auth:** Bearer-Token (Shared Secret), intern nur erreichbar (LAN/TLS); Rotation s. Offene Punkte.
-- **Versioning:** `/api/v1`, Fehler als RFC 7807 `application/problem+json`.
+- **Versioning:** `/api/v1`, Fehler als **RFC 9457** (7807-Nachfolger) `application/problem+json` — flohmarkt liefert RFC-9457-Envelope (typ/title/status/detail/instance), Stand 2026-12-11 implementiert.
 - **Bilder:** flohmarkt liefert URLs (eigener Storage); socialmedia lädt & uploadet je Plattform (Bluesky/Mastodon brauchen eigenen Asset-Upload).
 
-### Endpoints (alle in `flohmarkt`, Client-Implementation in `socialmedia`)
+### Endpoints — Stand: implementiert in flohmarkt 2026-12-11 (Verben/Querys wie realisiert)
 
-- [ ] `POST /api/v1/jobs` — Job erzeugen `{kind: promote|unpromote, sku, idempotency_key?}` → `201 {job_id}`
-- [ ] `GET /api/v1/jobs?state=queued&limit=` — Warteschlange lesen (Polling durch socialmedia, default 50)
-- [ ] `POST /api/v1/jobs/{job_id}/claim` — atomar claimen, liefert Job inkl. `Article` + `lease_until`; Doppel-Claim → `409`
-- [ ] `PATCH /api/v1/jobs/{job_id}` — Ergebnis melden `{state: done|failed, posts[], error?}`
-- [ ] `GET /api/v1/jobs/{job_id}` — Status (UI / Inspektion)
-- [ ] `GET /api/v1/articles?status=promotable&cursor=&limit=` — Artikel-Katalog (Fallback/Dry-Run)
-- [ ] `GET /api/v1/articles/{sku}` — Einzelartikel
-- [ ] `GET /healthz` — Liveness/Readiness
+- [x] `POST /api/v1/jobs/` — Job anstellen: Body `{aufgabe: promote|unpromote, artikel_sku, idempotenz_schluessel?}` → `201 {count, results:[V1Job]}`; Idempotenz-Kollision → `409`. (flohmarkt: `JobListAnstellenView`)
+- [x] `GET /api/v1/jobs/?status=wartend|angemeldet|vollzogen|fehlgeschlagen|zurueckgezogen` — Warteschlange lesen (Polling durch socialmedia; Response `{count, results:[V1Job]}`). (flohmarkt: `JobListAnstellenView`)
+- [x] `POST /api/v1/jobs/{job_id}/claim/` — atomar claimen → 200 V1Job mit Lease (`ablauf_zeit = jetzt + 10 min`); falscher Zustand → `404`/`409`. (flohmarkt: `JobClaimView`)
+- [x] `PATCH /api/v1/jobs/{job_id}/` — Ergebnis melden `{status: vollzogen|fehlgeschlagen, posts[]?, fehlermeldung?}`; nur aus `angemeldet` möglich, sonst `409`; abgelaufener Lease ⇒ Reset nach `wartend`, dann `409`. (flohmarkt: `JobDetailView`)
+- [x] `GET /api/v1/jobs/{job_id}/` — Status (UI / Inspektion). (flohmarkt: `JobDetailView`)
+- [x] `GET /api/v1/artikel/?status=verfuegbar|verkauft` — Artikel-Katalog (Fallback/Dry-Run). (flohmarkt: `V1ArtikelListeView`)
+- [x] `GET /healthz/` — Liveness (ohne Auth, ohne DB). (flohmarkt: `HealthzView`)
+
+> **Benennung:** flohmarkt nutzt deutsche Feld-/Statusnamen (`aufgabe`, `artikel_sku`, `idempotenz_schluessel`, `wartend`/`angemeldet`/`vollzogen`). Der Client in `socialmedia` mappt auf die eigenen pydantic-Schemas (siehe unten). `GET /api/v1/artikel/{sku}` existiert nicht als Einzel-Endpunkt — SKU-Filterung läuft über den Katalog; der Client hält das Mapping lokal.
 
 ### Schemas (v1, pydantic auf beiden Seiten)
+
+> **Abbildung flohmarkt → pydantic** (flohmarkt liefert deutsche Feldnamen, s. models.py-Export `src/flohmarkt_export/jobs_models.py`):
+> `aufgabe`→`kind`, `artikel_sku`→`sku`, `idempotenz_schluessel`→`idempotency_key`,
+> `status`→`state` mit Werten `wartend→queued`, `angemeldet→claimed`, `vollzogen→done`,
+> `fehlgeschlagen→failed`, `zurückgezogen→withdrawn` (vom Client zu entscheiden, ob durchgereicht),
+> `ablauf_zeit`→`lease_until`, `fehlermeldung`→`error`.
+> Der Client mappt beim Empfang; der Export in `src/flohmarkt_export/jobs_models.py` ist die Referenz.
 
 ```python
 Article  { sku, title, description, category, condition?,
@@ -80,7 +88,7 @@ Post     { platform, account_handle, post_id, url,
 
 ### Verhalten & Kontrakt
 
-- [ ] `claim` setzt `state=claimed` + `lease_until` (z. B. 10 min); Abbruch in socialmedia → Job fällt nach Lease-Timeout auf `queued` zurück (flohmarkt räumt ab)
+- [x] `claim` setzt `state=claimed` + `lease_until` (**10 min**, in flohmarkt implementiert); Abbruch in socialmedia → Job fällt nach Lease-Timeout auf `queued` zurück (flohmarkt räumt ab)
 - [ ] Verkauf/Preis-Änderung in flohmarkt → flohmarkt erzeugt `unpromote`-Job (bzw. neues `promote`); socialmedia entscheidet je Plattform: Post entfernen vs. "VERKAUFT" markieren
 - [ ] socialmedia: Exponential-Backoff-Retry bei Netzwerkfehlern (max 3), `429` + `Retry-After` respektieren
 - [ ] Fehler-Vertrag: `404` unbekannter Job/SKU · `409` Claim-Conflict/nicht promotable · `422` invalides Article (z. B. fehlende Bilder) · `429 + Retry-After` bei Overload
